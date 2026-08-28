@@ -57,6 +57,14 @@ uv run main.py tools.<ツール>          # tools/ 配下はドット区切り�
 | [`inspect/ripple`](inspect/ripple/README.md)                   | `波紋`       | 同心円の波で歪ませる。座標を全部2倍にして半径の逆数を打ち消す。**双一次補間を最後まで読めた初の例**。`詳細設定` は `+0x70` の後半リスト |
 | [`inspect/image_loop`](inspect/image_loop/README.md)           | `画像ループ` | 敷き詰めて無限スクロール。**画素を1つも直接触らない**(table 経由のみ)。**トラックバーのアニメーションを自分で積分する唯一のエフェクト** |
 | [`inspect/polar_coordinate_transform`](inspect/polar_coordinate_transform/README.md) | `極座標変換` | 行が輪・列が放射線になる極座標写像。出力は**必ず正方形**で、中心へ寄るほど標本を増やす**適応的スーパーサンプリング**を持つ |
+| [`inspect/monochromatic`](inspect/monochromatic/README.md) | `単色化`     | 色差を指定色へ寄せる1行の lerp。`sar` が floor なので**丸めは常に ceil**。浮動小数点0命令の3例目 |
+| [`inspect/convert_gamut`](inspect/convert_gamut/README.md) | `特定色域変換` | キー距離を作る117バイトが `クロマキー` と**バイト単位で同一**。`境界補正` はアルファを書かず**混合率**に掛ける |
+| [`inspect/rgb_split`](inspect/rgb_split/README.md)         | `色ずれ`     | R/G/B を別方向へずらすため**自前で RGB へ往復する**。その逆行列は RGB 空間で合成する8つのブレンド関数と共通 |
+| [`inspect/advanced_color`](inspect/advanced_color/README.md) | `拡張色設定` | **画素に1バイトも触らない**。1つ上のエントリの `ex_data` に色を書き、色ボタンはトラックバーの区間値を書き換える |
+| [`inspect/gradation`](inspect/gradation/README.md)         | `グラデーション` | 4形状 × 13合成モード。**ブレンド関数テーブルの添字と AviUtl の合成モード名の対応を確定させた**エフェクト |
+| [`inspect/noise`](inspect/noise/README.md)                 | `ノイズ`     | `func_init` が共有 LUT 4本と 256×256 の乱数場を作る。6オクターブの値ノイズで、**x と z は余弦補間・y だけ線形** |
+| [`inspect/composite_image`](inspect/composite_image/README.md) | `画像ファイル合成` | **オブジェクト `画像ファイル` と `func_proc` を共有**(`flag & 8` で分岐)。`拡大率 100%` だけリサンプリングを通らない |
+| [`inspect/composite_video`](inspect/composite_video/README.md) | `動画ファイル合成` | 同じ構図の2例目で画素は6バイト。フレーム番号は**区間を列挙して `再生速度` を積分**し、`同期` はグローバル経由 |
 
 ## アドレス図鑑と共通実装 ([`inspect/common`](inspect/common/README.md))
 
