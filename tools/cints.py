@@ -57,8 +57,14 @@ def msvc_div(x: int, magic: int = MAGIC_1000, shift: int = 6) -> int:
         add  edx, eax
 
     With magic = 0x10624dd3, shift 6 divides by 1000 and shift 4 by 250.
+
+    `magic` is sign-extended first, because `imul` is signed: MSVC emits a
+    magic above 2**31 when the divisor is negative, and reading those bytes as
+    an unsigned constant silently gives a different quotient. 極座標変換's
+    `0xae147ae1` (shift 5) is such a case - it divides by **-100**, not 100.
+    Every magic below 2**31 is unaffected.
     """
-    hi = to_i32((x * magic) >> 32)
+    hi = to_i32((x * to_i32(magic)) >> 32)
     q = hi >> shift
     return q + (1 if q < 0 else 0)
 
@@ -71,7 +77,7 @@ def divisor_of(magic: int, shift: int, lo: int = -(1 << 22), hi: int = 1 << 22) 
     so a script can print "shift 4 really is /250" as a verified fact rather
     than as arithmetic the reader has to trust.
     """
-    d = round((1 << (32 + shift)) / magic)
+    d = round((1 << (32 + shift)) / to_i32(magic))
     if d == 0:
         return None
     for x in range(lo, hi, 997):
