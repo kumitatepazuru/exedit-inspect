@@ -61,7 +61,7 @@ uv run main.py tools.<ツール>          # tools/ 配下はドット区切り�
 | [`inspect/convert_gamut`](inspect/convert_gamut/README.md) | `特定色域変換` | キー距離を作る117バイトが `クロマキー` と**バイト単位で同一**。`境界補正` はアルファを書かず**混合率**に掛ける |
 | [`inspect/rgb_split`](inspect/rgb_split/README.md)         | `色ずれ`     | R/G/B を別方向へずらすため**自前で RGB へ往復する**。その逆行列は RGB 空間で合成する8つのブレンド関数と共通 |
 | [`inspect/advanced_color`](inspect/advanced_color/README.md) | `拡張色設定` | **画素に1バイトも触らない**。1つ上のエントリの `ex_data` に色を書き、色ボタンはトラックバーの区間値を書き換える |
-| [`inspect/gradation`](inspect/gradation/README.md)         | `グラデーション` | 4形状 × 13合成モード。**ブレンド関数テーブルの添字と AviUtl の合成モード名の対応を確定させた**エフェクト |
+| [`inspect/gradation`](inspect/gradation/README.md)         | `グラデーション` | 4形状 × 13合成モード。**ブレンド関数2枚のテーブル(26関数)全部の式を確定させた**エフェクト。片方の表だけ4モードの変換 shift が2ビットずれ、素朴な式の64倍の値になる |
 | [`inspect/noise`](inspect/noise/README.md)                 | `ノイズ`     | `func_init` が共有 LUT 4本と 256×256 の乱数場を作る。6オクターブの値ノイズで、**x と z は余弦補間・y だけ線形** |
 | [`inspect/composite_image`](inspect/composite_image/README.md) | `画像ファイル合成` | **オブジェクト `画像ファイル` と `func_proc` を共有**(`flag & 8` で分岐)。`拡大率 100%` だけリサンプリングを通らない |
 | [`inspect/composite_video`](inspect/composite_video/README.md) | `動画ファイル合成` | 同じ構図の2例目で画素は6バイト。フレーム番号は**区間を列挙して `再生速度` を積分**し、`同期` はグローバル経由 |
@@ -88,6 +88,7 @@ uv run main.py tools.<ツール>          # tools/ 配下はドット区切り�
 | `tools.track_scale`      | `+0x74` 拡張ブロックの解読 ―― 表示スケール / スライダーのドラッグ範囲 / 多成分コントロールのグループ化マーカー。`--groups` で全エフェクト分の根拠を出力 |
 | `tools.disasm`           | capstone 逆アセンブル。絶対メモリオペランドの定数解決と、アドレス指定・ルール指定どちらの注釈にも対応                                                   |
 | `tools.decompile`        | angr の範囲限定デコンパイル。`--calls` で直接呼び出し先を列挙                                                                                           |
+| `tools.emulate`          | Unicorn による実バイト列の直接実行。呼び出し以外に副作用が無い leaf 関数(`call` を持たない)限定で、ポインタ/値のエイリアシングを angr が誤読するケースの答え合わせに使う([`グラデーション` の合成関数13種](inspect/gradation/verify_blend_formulas.py)が実例) |
 | `tools.xrefs`            | 任意の VA への参照を全画像から検索し、どのエフェクトのコードかを推定                                                                                    |
 | `tools.pe_image`         | (ライブラリ)PE を VA でアドレッシングする共通基盤                                                                                                       |
 | `tools.cints`            | (ライブラリ)C / x86 の整数意味論。`c_div`(0方向切り捨て)、`sar`(floor)、MSVC のマジックナンバー除算の逐語再現                                           |
