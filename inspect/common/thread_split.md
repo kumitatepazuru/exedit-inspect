@@ -70,6 +70,14 @@ skip:                       skip:                            jne  return
 スロットに `mov r32, 1` があるのは数箇所しかない
 (`uv run main.py inspect/sharp/verify_thread_split.py` §3)。
 
+差し替えを持つ側の例が [`インターレース解除`](../deinterlacing/README.md) で、
+2本のワーカーが両方ともこの形である。しかもこのエフェクトは**行ループの外に
+無条件でない書き込み**を持つ ―― `tid == 0` が画像の1行上に0行目を、
+`tid == thread_num - 1` が1行下に `h-1` 行目を複製する。差し替え後は
+`thread_num = 1` なので `tid 0` が両方を担当し、§4 の重複書き込みにも
+ならない。`寸法` の取り方はワーカーで違い、`worker_field` は
+`ceil(h/2)`(置き換える行の本数)、`worker_blend` は `h` である。
+
 `ぼかし` の中ですら分かれている:
 
 | ワーカー                                | 形            |

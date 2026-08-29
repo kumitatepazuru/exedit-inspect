@@ -15,11 +15,18 @@ problems: whatever the compiler actually generated is what executes.
 
 This only works for functions that do not `call` anything (no CRT helpers, no
 other exedit routines) - true of every blend-mode function, which are pure
-integer arithmetic over their five arguments. `call_cdecl` maps the whole PE
-image read+exec at its preferred base (so absolute memory operands into
-.rdata resolve correctly), a scratch stack, and a scratch data page, then runs
-one `cdecl` call and returns whatever ended up in the data page plus the
-final EAX.
+integer arithmetic over their five arguments, and of the two SSE2 workers
+behind `インターレース解除`. `call_cdecl` maps the whole PE image read+exec at
+its preferred base (so absolute memory operands into .rdata resolve
+correctly), a scratch stack, and a scratch data page, then runs one `cdecl`
+call and returns whatever ended up in the data page plus the final EAX.
+
+`Sandbox` is the same machine with the scratch page opened up: instead of one
+four-word pixel it hands out a megabyte of RAM the caller lays out itself.
+That is what a *worker* needs - a `FILTER_PROC_INFO` to point at, an image
+buffer to chew on, and the effect's parameter globals poked into .data - and
+it turns "run the real bytes over a real buffer and diff against a Python
+reimplementation" into a two-line test (inspect/deinterlacing/verify_*.py).
 
 As a library:
 
@@ -31,6 +38,26 @@ As a library:
                         pixel_in=(0x2000, 0x2000, 0x2000, 0x1000))
     # pixel == (y, cb, cr, a) written back through the first argument
 
+    from tools.emulate import Sandbox
+
+    sb = Sandbox(img)                       # PE + stack + 1 MB of scratch
+    sb.u32(fpip + 0xAC, buffer_va)          # build the struct the worker reads
+    sb.put_words(buffer_va, pixels)
+    sb.call(0x1005b0d0, [tid, thread_num, 0, fpip])
+    out = sb.words(buffer_va, len(pixels))
+
+`ObjectCanvas` puts the exedit-shaped world on top of that - a
+`FILTER_PROC_INFO` with the private `+0xAC`/`+0xB0`/`+0xB4`/`+0xB8`/`+0xEC`
+fields filled in, two 8-byte-per-pixel buffers, and `run(worker, thread_num)`
+to drive every thread over it:
+
+    from tools.emulate import ObjectCanvas
+
+    cv = ObjectCanvas(img, w=16, h=8)
+    cv.fill_random(seed=1)
+    cv.run(0x1005b0d0, thread_num=4)
+    cv.pixel(x, y)                          # (y, cb, cr, a) after the run
+
 As a script (dumps the raw bytes written back for one call, mostly for
 sanity-checking the harness itself):
 
@@ -38,6 +65,7 @@ sanity-checking the harness itself):
 """
 
 import argparse
+import random
 import struct
 
 import unicorn
@@ -109,6 +137,200 @@ def call_cdecl(img: PEImage, func_va: int, int_args: list[int],
 
     y, cb, cr, a = struct.unpack("<4h", uc.mem_read(DATA_BASE, 8))
     return {"pixel": (y, cb, cr, a), "eax": uc.reg_read(UC.UC_X86_REG_EAX)}
+
+
+class Sandbox:
+    """The PE image, a stack, and a block of scratch RAM the caller lays out.
+
+    `call_cdecl` above is enough for a leaf that takes scalars and one pixel.
+    A *worker* takes `(thread_id, thread_num, param1, param2)` and reaches
+    everything else through pointers - `FILTER_PROC_INFO` fields at
+    exedit-private offsets, the object image buffer, and the parameter
+    globals `func_proc` left in .data. Handing those out means owning the
+    memory map, so this class exposes it: `write`/`u32`/`put_words` to build
+    the world, `call` to run one function, `read`/`words` to see what changed.
+
+    Writes into the mapped image are allowed and persist for the lifetime of
+    the Sandbox - that is how a worker's parameter global gets set without
+    running `func_proc` first. Nothing is written back to the file on disk.
+
+    Same restriction as `call_cdecl`: the callee must not `call` anything,
+    since no imports are resolved and no thunks are mapped.
+    """
+
+    def __init__(self, img: PEImage, scratch_base: int = DATA_BASE,
+                 scratch_size: int = 0x00100000):
+        self.img = img
+        self.scratch_base = scratch_base
+        self.scratch_size = scratch_size
+        uc = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_32)
+        base = _page_align_down(img.image_base)
+        end = _page_align_up(img.image_base - base + len(img.data))
+        uc.mem_map(base, end, unicorn.UC_PROT_ALL)
+        uc.mem_write(img.image_base, bytes(img.data))
+        uc.mem_map(STACK_BASE, STACK_SIZE, unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE)
+        uc.mem_map(scratch_base, _page_align_up(scratch_size),
+                   unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE)
+        self.uc = uc
+        self.esp0 = 0
+
+    # -- memory ------------------------------------------------------------
+
+    def write(self, va: int, data: bytes) -> None:
+        self.uc.mem_write(va, bytes(data))
+
+    def read(self, va: int, size: int) -> bytes:
+        return bytes(self.uc.mem_read(va, size))
+
+    def u32(self, va: int, value: int) -> None:
+        """Store one dword. Building a struct is mostly this."""
+        self.uc.mem_write(va, struct.pack("<I", value & 0xFFFFFFFF))
+
+    def fill(self, va: int, size: int, byte: int = 0) -> None:
+        self.uc.mem_write(va, bytes([byte]) * size)
+
+    def words(self, va: int, count: int) -> list:
+        """`count` signed 16-bit words - the shape every exedit pixel has."""
+        return list(struct.unpack(f"<{count}h", self.read(va, 2 * count)))
+
+    def put_words(self, va: int, values) -> None:
+        vals = list(values)
+        self.write(va, struct.pack(f"<{len(vals)}h", *vals))
+
+    # -- execution ---------------------------------------------------------
+
+    def call(self, func_va: int, args: list, count: int = 20_000_000) -> int:
+        """One `cdecl` call with `args` pushed left-to-right. Returns EAX.
+
+        `count` bounds instruction retirement rather than wall clock, so a
+        runaway loop fails loudly instead of hanging the test.
+        """
+        esp = STACK_BASE + STACK_SIZE // 2 - 4
+        self.esp0 = esp     # where the return sentinel went; args start at esp0+4.
+                            # Kept so a caller can read back what the callee
+                            # pushed for a call of its own (see
+                            # inspect/deinterlacing/verify_field_select.py,
+                            # which recovers the worker address func_proc
+                            # handed to exec_multi_thread_func).
+        self.uc.mem_write(esp, struct.pack("<I", RETURN_SENTINEL))
+        for i, a in enumerate(args):
+            self.uc.mem_write(esp + 4 + 4 * i, struct.pack("<I", a & 0xFFFFFFFF))
+        for reg in (UC.UC_X86_REG_EAX, UC.UC_X86_REG_EBX, UC.UC_X86_REG_ECX,
+                    UC.UC_X86_REG_EDX, UC.UC_X86_REG_ESI, UC.UC_X86_REG_EDI,
+                    UC.UC_X86_REG_EBP):
+            self.uc.reg_write(reg, 0)
+        self.uc.reg_write(UC.UC_X86_REG_ESP, esp)
+        self.uc.emu_start(func_va, RETURN_SENTINEL, timeout=0, count=count)
+        return self.uc.reg_read(UC.UC_X86_REG_EAX)
+
+
+class ObjectCanvas:
+    """A `Sandbox` laid out the way an exedit *object effect* worker expects.
+
+    Object-effect workers are handed `(thread_id, thread_num, fp, fpip)` and
+    read the world through `FILTER_PROC_INFO`'s exedit-private fields
+    (filter_registration.md §3):
+
+        +0xAC  image buffer, 8 bytes/pixel (y, cb, cr, a as int16)
+        +0xB0  the paired scratch buffer
+        +0xB4  object width  [px]        +0xB8  object height [px]
+        +0xEC  buffer row pitch [px]     +0xF0  rows allocated
+
+    Both buffers are allocated with `slack` rows above and below row 0, since
+    workers with a vertical kernel write a duplicate of the first/last row
+    just outside the image (inspect/deinterlacing). `base` therefore points at
+    row 0, not at the allocation - negative row indices are legal and
+    readable, which is what makes "did it write outside the image?" a question
+    this class can answer.
+
+    Row 0 is 16-byte aligned and `pitch` defaults to even, because SSE2
+    workers store with `movdqa`/`movntdq` and would fault otherwise.
+    """
+
+    PIXEL = 8  # bytes
+
+    def __init__(self, img: PEImage, w: int, h: int, pitch: int | None = None,
+                 slack: int = 4, fp: int = 0):
+        if pitch is None:
+            pitch = w + (w & 1)
+        if pitch % 2:
+            raise ValueError("pitch must be even: SSE2 workers need 16-byte aligned rows")
+        self.w, self.h, self.pitch, self.slack, self.fp = w, h, pitch, slack, fp
+        self.row_bytes = pitch * self.PIXEL
+        self.rows = h + 2 * slack
+
+        self.sb = Sandbox(img)
+        b = self.sb.scratch_base
+        self.fpip = b
+        self.image = _align16(b + 0x1000 + slack * self.row_bytes)
+        self.temp = _align16(self.image + (self.rows + slack) * self.row_bytes)
+        end = self.temp + (self.rows + slack) * self.row_bytes
+        if end - b > self.sb.scratch_size:
+            raise ValueError("canvas does not fit in the sandbox scratch")
+
+        self.sb.u32(self.fpip + 0xAC, self.image)
+        self.sb.u32(self.fpip + 0xB0, self.temp)
+        self.sb.u32(self.fpip + 0xB4, w)
+        self.sb.u32(self.fpip + 0xB8, h)
+        self.sb.u32(self.fpip + 0xEC, pitch)
+        self.sb.u32(self.fpip + 0xF0, self.rows)
+
+    # -- addressing --------------------------------------------------------
+
+    def index(self, x: int, y: int) -> int:
+        """Flat pixel index, as the worker's pointer arithmetic sees it.
+
+        Not `(x, y)` clamped to the image: `x` past the pitch or `y` past the
+        height simply lands on the next row, which is exactly the aliasing a
+        SIMD worker with a +-1 pixel window produces at the row ends.
+        """
+        return y * self.pitch + x
+
+    def addr(self, idx: int, buffer: str = "image") -> int:
+        return (self.image if buffer == "image" else self.temp) + idx * self.PIXEL
+
+    # -- contents ----------------------------------------------------------
+
+    def fill_random(self, seed: int = 0, lo: int = -2048, hi: int = 4096,
+                    buffer: str = "image") -> dict:
+        """Fill slack rows included, so nothing the worker reads is unmapped
+        garbage. Returns {index: [y, cb, cr, a]} as the reference's input."""
+        rnd = random.Random(seed)
+        out = {}
+        for y in range(-self.slack, self.h + self.slack):
+            for x in range(self.pitch):
+                i = self.index(x, y)
+                out[i] = [rnd.randint(lo, hi) for _ in range(4)]
+                self.sb.put_words(self.addr(i, buffer), out[i])
+        return out
+
+    def load(self, pixels: dict, buffer: str = "image") -> None:
+        for i, v in pixels.items():
+            self.sb.put_words(self.addr(i, buffer), v)
+
+    def dump(self, buffer: str = "image") -> dict:
+        out = {}
+        for y in range(-self.slack, self.h + self.slack):
+            for x in range(self.pitch):
+                i = self.index(x, y)
+                out[i] = self.sb.words(self.addr(i, buffer), 4)
+        return out
+
+    def pixel(self, x: int, y: int, buffer: str = "image") -> list:
+        return self.sb.words(self.addr(self.index(x, y), buffer), 4)
+
+    # -- execution ---------------------------------------------------------
+
+    def run(self, worker_va: int, thread_num: int = 1) -> None:
+        """Every thread, in id order. Real exedit runs them concurrently; the
+        sequential order here is the one a race-free worker must agree with,
+        so a difference against it *is* the race."""
+        for tid in range(thread_num):
+            self.sb.call(worker_va, [tid, thread_num, self.fp, self.fpip])
+
+
+def _align16(va: int) -> int:
+    return (va + 15) & ~15
 
 
 def run(dll_path: str, headers: list[str], argv: list[str] | None = None) -> None:
