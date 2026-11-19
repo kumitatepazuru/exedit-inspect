@@ -25,8 +25,19 @@ them is credited to whichever registered function happens to precede it. Treat
 a small `+0x...` offset as a real attribution and a huge one (`+0x25996`) as
 "somewhere after that entry".
 
+Direct `call`/`jmp` to a function are the one kind of reference this scan
+cannot see: they are encoded as rel32 displacements, not as the target's VA.
+`--rel` adds a second scan that decodes every `E8`/`E9` byte in .text as a
+rel32 branch and keeps the ones landing on the target. That scan is just as
+dumb (an `E8` byte inside some other instruction can alias a real call), so
+the hits are printed with the instruction decoded from the nearest function
+entry, and anything that does not decode as `call`/`jmp` at that address is
+flagged. This used to be copy-pasted into ten inspect/*/verify_registration.py
+scripts; `rel_branch_targets` / `rel_callers` are the shared version.
+
     uv run main.py tools.xrefs --addr 0x101a6b98
     uv run main.py tools.xrefs --addr 0x1004f260 --addr 0x1004e9c0
+    uv run main.py tools.xrefs --addr 0x10048320 --rel     # who calls this function
 """
 
 import argparse
@@ -55,6 +66,43 @@ def scan(img: PEImage, target: int) -> list[int]:
             return out
         out.append(i + img.image_base)
         pos = i + 1
+
+
+def rel_branch_targets(img: PEImage, opcodes: tuple = (0xE8, 0xE9)) -> dict:
+    """{target_va: [source_va, ...]} for every byte in .text that, read as an
+    `E8`/`E9` rel32 branch, lands somewhere. Unfiltered - callers decide which
+    targets are interesting and must confirm the source decodes as a branch."""
+    out = {}
+    for s in img.pe.sections:
+        if s.Name.rstrip(b"\x00") != b".text":
+            continue
+        base = img.image_base + s.VirtualAddress
+        size = max(s.Misc_VirtualSize, s.SizeOfRawData)
+        data = img.data[s.VirtualAddress:s.VirtualAddress + size]
+        for i in range(len(data) - 5):
+            if data[i] in opcodes:
+                rel = struct.unpack_from("<i", data, i + 1)[0]
+                out.setdefault((base + i + 5 + rel) & 0xFFFFFFFF, []).append(base + i)
+    return out
+
+
+def rel_callers(img: PEImage, target: int, opcodes: tuple = (0xE8,)) -> list[int]:
+    """Source VAs of every `call rel32` (or, with opcodes=(0xE8, 0xE9), also
+    `jmp rel32`) whose destination is `target`."""
+    return rel_branch_targets(img, opcodes).get(target, [])
+
+
+def decode_at(img: PEImage, va: int, anchor: int | None = None):
+    """The instruction that starts exactly at `va`, decoded in sync from
+    `anchor` when possible (see instruction_containing), else straight at `va`."""
+    md = make_md()
+    if anchor is not None and 0 <= va - anchor < 0x8000:
+        for insn in md.disasm(img.code(anchor, va - anchor + 16), anchor):
+            if insn.address == va:
+                return insn
+            if insn.address > va:
+                break
+    return next(md.disasm(img.code(va, 16), va), None)
 
 
 def instruction_containing(img: PEImage, va: int, target: int, anchor: int | None = None,
@@ -141,15 +189,32 @@ def report(img: PEImage, target: int, owners) -> None:
             print(f"  0x{va:08x} [{sec:8}] (data)")
 
 
+def report_rel(img: PEImage, target: int, owners, branches: dict) -> None:
+    hits = branches.get(target, [])
+    print(f"\n=== 0x{target:08x} : {len(hits)} rel32 call/jmp candidate(s) ===")
+    for va in hits:
+        own = owner_of(owners, va)
+        insn = decode_at(img, va, anchor=own[0] if own else None)
+        real = insn is not None and insn.mnemonic in ("call", "jmp") and insn.address == va
+        asm = f"{insn.mnemonic} {insn.op_str}" if insn else "<undecodable>"
+        flag = "" if real else "   <- not an instruction boundary from the nearest entry; likely alias"
+        print(f"  0x{va:08x}: {asm:<28} ({nearest_owner(owners, va)}){flag}")
+
+
 def run(dll_path: str, headers: list[str], argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="tools.xrefs")
     parser.add_argument("--addr", action="append", required=True, help="VA to look for; repeatable")
+    parser.add_argument("--rel", action="store_true",
+                        help="also list rel32 call/jmp sites that branch to each address")
     args = parser.parse_args(argv or [])
 
     img = PEImage(dll_path)
     owners = function_owners(img)
+    branches = rel_branch_targets(img) if args.rel else None
     for a in args.addr:
         report(img, int(a, 0), owners)
+        if branches is not None:
+            report_rel(img, int(a, 0), owners, branches)
 
 
 if __name__ == "__main__":

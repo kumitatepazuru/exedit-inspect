@@ -47,6 +47,9 @@ def resolve_operand(img: PEImage, insn) -> str:
     va = int(m.group(1), 16)
     if not img.valid(va, 4):
         return ""
+    imp = img.import_name(va)
+    if imp:     # `call dword ptr [IAT]`: the slot's file bytes are a hint/name RVA, not data
+        return f"  ; {imp}"
     parts = [f"i32={img.i32(va)}"]
     f32 = img.f32(va)
     if f32 is not None and (abs(f32) < 1e12) and (abs(f32) > 1e-12 or f32 == 0.0):

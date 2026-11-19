@@ -46,6 +46,28 @@ As a library:
     sb.call(0x1005b0d0, [tid, thread_num, 0, fpip])
     out = sb.words(buffer_va, len(pixels))
 
+A function that *does* `call` - a func_proc that only dispatches to shared
+exedit routines - can still run if every callee is replaced by a Python
+stub (`Sandbox.stub(va, handler)` for rel32 targets, `Sandbox.new_stub()` for
+function pointers fetched from a struct). The stubs log `(target, args)` in
+`sb.calls`, so the test asserts on *what was handed to whom* instead of on
+pixels (inspect/offscreen_rendering/verify_*.py):
+
+    sb.stub(0x10081f90)                     # table[0x48] clear: just record it
+    sb.stub(0x10048320, lambda sb, a: snapshot(sb, a[0]))
+    eax = sb.call(0x10048670, [fpip])
+    sb.calls_to(0x10081f90)                 # [(dst, x, y, w, h, ...), ...]
+
+Win32 calls go through the IAT (`call dword ptr [0x1009a284]`), whose file
+bytes are unbound hint/name RVAs. `Sandbox.stub_import(iat_va, handler, nargs)`
+points the slot at a stub that pops its arguments like the real `stdcall` API
+(inspect/group/verify_ui_range.py runs a settings-window helper that way):
+
+    sb.stub_import(0x1009a284, lambda sb, a: texts.append(sb.cstr(a[1])), 2)   # SetWindowTextA
+
+Every entry point sets the x87 control word to MSVC's 0x27F first (see
+MSVC_FPCW): Unicorn's default of 0 would run x87 code at single precision.
+
 `ObjectCanvas` puts the exedit-shaped world on top of that - a
 `FILTER_PROC_INFO` with the private `+0xAC`/`+0xB0`/`+0xB4`/`+0xB8`/`+0xEC`
 fields filled in, two 8-byte-per-pixel buffers, and `run(worker, thread_num)`
@@ -78,6 +100,17 @@ STACK_SIZE = 0x00010000
 DATA_BASE = 0x00400000
 DATA_SIZE = 0x00001000
 RETURN_SENTINEL = 0x00200000  # unmapped; emulation stops when EIP lands here
+STUB_BASE = 0x00280000        # Sandbox.new_stub() hands out addresses here (below the stack, clear of scratch)
+STUB_SIZE = 0x00001000
+
+# x87 control word the code under test expects. Unicorn starts the FPU with
+# FPCW = 0x0000: precision control 00 (24-bit single!) and every exception
+# unmasked. exedit runs inside aviutl.exe, whose MSVC CRT leaves the 32-bit
+# default `_PC_53 | _RC_NEAR | all masked` = 0x027F. Emulating x87 code with
+# the Unicorn default silently rounds every intermediate to float precision -
+# inspect/group/verify_matrix.py caught it as 6e-6 errors in a 3x3 matrix and
+# +-1 in truncated translations. Integer/SSE2 emulation is unaffected.
+MSVC_FPCW = 0x027F
 
 _PAGE = 0x1000
 
@@ -132,6 +165,7 @@ def call_cdecl(img: PEImage, func_va: int, int_args: list[int],
                 UC.UC_X86_REG_ESI, UC.UC_X86_REG_EDI, UC.UC_X86_REG_EBP):
         uc.reg_write(reg, 0)
     uc.reg_write(UC.UC_X86_REG_ESP, esp)
+    uc.reg_write(UC.UC_X86_REG_FPCW, MSVC_FPCW)
 
     uc.emu_start(func_va, RETURN_SENTINEL, timeout=0, count=200000)
 
@@ -154,8 +188,14 @@ class Sandbox:
     the Sandbox - that is how a worker's parameter global gets set without
     running `func_proc` first. Nothing is written back to the file on disk.
 
-    Same restriction as `call_cdecl`: the callee must not `call` anything,
-    since no imports are resolved and no thunks are mapped.
+    Same restriction as `call_cdecl` by default: the callee must not `call`
+    anything, since no imports are resolved and no thunks are mapped. The way
+    around it is `stub()`: every callee the function reaches is replaced by a
+    Python callback that sees the arguments, records them, and returns a
+    value. That turns "what does this dispatcher hand to whom, in what order,
+    with which fields of fpip set at that moment" into something a script can
+    assert on - the shape of question a func_proc that only calls shared
+    exedit routines raises (inspect/offscreen_rendering).
     """
 
     def __init__(self, img: PEImage, scratch_base: int = DATA_BASE,
@@ -171,8 +211,75 @@ class Sandbox:
         uc.mem_map(STACK_BASE, STACK_SIZE, unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE)
         uc.mem_map(scratch_base, _page_align_up(scratch_size),
                    unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE)
+        uc.mem_map(STUB_BASE, STUB_SIZE, unicorn.UC_PROT_ALL)
+        uc.reg_write(UC.UC_X86_REG_FPCW, MSVC_FPCW)   # see MSVC_FPCW
         self.uc = uc
         self.esp0 = 0
+        self.calls = []         # [(stub_va, args_tuple)] in call order, see stub()
+        self._next_stub = STUB_BASE
+
+    # -- stubs -------------------------------------------------------------
+
+    def stub(self, va: int, handler=None, nargs: int = 12, name: str = "", pop: int = 0) -> int:
+        """Replace whatever is at `va` with a Python callee.
+
+        When execution reaches `va` the hook reads `nargs` dwords above the
+        return address, appends `(va, args)` to `self.calls`, calls
+        `handler(self, args)` if given (it may read/write memory, including
+        recursing into `self.call`-free code paths by mutating state), sets EAX
+        to its return value (default 0), and performs the `ret` itself. The
+        original bytes are never executed. Returns `va` for chaining.
+
+        `pop` is how many argument dwords the callee removes: 0 for `cdecl`
+        (exedit's own functions, `wsprintfA`), the argument count for
+        `stdcall` (every other Win32 API - `SetWindowTextA` is `pop=2`).
+        Getting it wrong leaves ESP off by `4*pop` after the call, which
+        usually surfaces as a crash at the caller's `ret`.
+
+        `args` holds raw unsigned dwords; callers that care about sign use
+        `to_i32` from tools.cints.
+        """
+        def hook(uc, address, size, _user):
+            esp = uc.reg_read(UC.UC_X86_REG_ESP)
+            ret = struct.unpack("<I", uc.mem_read(esp, 4))[0]
+            args = struct.unpack(f"<{nargs}I", uc.mem_read(esp + 4, 4 * nargs))
+            self.calls.append((va, args))
+            eax = handler(self, args) if handler else 0
+            uc.reg_write(UC.UC_X86_REG_EAX, (eax or 0) & 0xFFFFFFFF)
+            uc.reg_write(UC.UC_X86_REG_ESP, esp + 4 + 4 * pop)
+            uc.reg_write(UC.UC_X86_REG_EIP, ret)
+        self.uc.hook_add(unicorn.UC_HOOK_CODE, hook, begin=va, end=va)
+        return va
+
+    def new_stub(self, handler=None, nargs: int = 12, pop: int = 0) -> int:
+        """`stub()` at a fresh address outside the image - for function
+        pointers the code under test fetches from a struct (a FILTER's
+        func_proc, an EXFUNC slot) rather than calling by rel32."""
+        va = self._next_stub
+        self._next_stub += 0x10
+        self.write(va, b"\xc3")     # never reached; keeps a disassembler happy
+        return self.stub(va, handler, nargs, pop=pop)
+
+    def stub_import(self, iat_va: int, handler=None, nargs: int = 4, stdcall: bool = True) -> int:
+        """Bind the IAT slot `iat_va` (`call dword ptr [iat_va]`) to a new stub.
+
+        The file's IAT holds unbound hint/name RVAs, so a Win32 call would jump
+        into unmapped memory. This points the slot at a `new_stub()` instead;
+        `stdcall=True` (the Win32 default) pops `nargs` dwords like the real
+        API would. Returns the stub address (what `calls_to` is keyed by)."""
+        va = self.new_stub(handler, nargs, pop=nargs if stdcall else 0)
+        self.u32(iat_va, va)
+        return va
+
+    def cstr(self, va: int, max_len: int = 256, encoding: str = "cp932") -> str:
+        b = self.read(va, max_len)
+        return b.split(b"\x00", 1)[0].decode(encoding, "replace")
+
+    def calls_to(self, va: int) -> list:
+        return [args for target, args in self.calls if target == va]
+
+    def i32(self, va: int) -> int:
+        return struct.unpack("<i", self.read(va, 4))[0]
 
     # -- memory ------------------------------------------------------------
 
@@ -220,6 +327,7 @@ class Sandbox:
                     UC.UC_X86_REG_EBP):
             self.uc.reg_write(reg, 0)
         self.uc.reg_write(UC.UC_X86_REG_ESP, esp)
+        self.uc.reg_write(UC.UC_X86_REG_FPCW, MSVC_FPCW)   # each call starts from the CRT default
         self.uc.emu_start(func_va, RETURN_SENTINEL, timeout=0, count=count)
         return self.uc.reg_read(UC.UC_X86_REG_EAX)
 

@@ -14,6 +14,7 @@ pointers contain. This module holds that boilerplate once.
     img.cstr(ptr)                # cp932 C string (filter/track names are cp932)
     img.valid(ptr)               # does this VA land inside the mapped image?
     img.code(0x1004e560, 0x200)  # raw bytes for capstone
+    img.import_name(0x1009a284)  # "USER32.dll!SetWindowTextA" - what an IAT slot is bound to
 
 Nothing here is exedit-specific; tools/filter_table.py builds on it.
 """
@@ -31,6 +32,31 @@ class PEImage:
         self.pe = pefile.PE(dll_path)
         self.image_base = self.pe.OPTIONAL_HEADER.ImageBase
         self.data = self.pe.get_memory_mapped_image()
+        self._imports = None
+
+    # -- imports -------------------------------------------------------------
+
+    def imports(self) -> dict:
+        """{IAT slot VA: "DLL!name"} for every imported function.
+
+        exedit calls the Win32 API as `call dword ptr [0x1009a284]`; the slot
+        holds an unbound hint/name RVA in the file, so neither the bytes there
+        nor tools/disasm's constant decoding say *which* function it is. The
+        import directory does. Before this existed, every script that wanted to
+        say "this is SetWindowTextA" hard-coded the name next to the address.
+        """
+        if self._imports is None:
+            self._imports = {}
+            for entry in getattr(self.pe, "DIRECTORY_ENTRY_IMPORT", []):
+                dll = entry.dll.decode("ascii", "replace")
+                for imp in entry.imports:
+                    name = imp.name.decode("ascii", "replace") if imp.name else f"#{imp.ordinal}"
+                    self._imports[imp.address] = f"{dll}!{name}"
+        return self._imports
+
+    def import_name(self, va: int) -> str | None:
+        """"DLL!name" when `va` is an IAT slot, else None."""
+        return self.imports().get(va)
 
     # -- address helpers ---------------------------------------------------
 
