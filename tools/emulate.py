@@ -102,6 +102,8 @@ DATA_SIZE = 0x00001000
 RETURN_SENTINEL = 0x00200000  # unmapped; emulation stops when EIP lands here
 STUB_BASE = 0x00280000        # Sandbox.new_stub() hands out addresses here (below the stack, clear of scratch)
 STUB_SIZE = 0x00001000
+FLD_TRAMPOLINE = STUB_BASE + 0xF00   # `fld qword ptr [FLD_SLOT]; ret` - see Sandbox.stub (float results)
+FLD_SLOT = STUB_BASE + 0xF10
 
 # x87 control word the code under test expects. Unicorn starts the FPU with
 # FPCW = 0x0000: precision control 00 (24-bit single!) and every exception
@@ -212,6 +214,9 @@ class Sandbox:
         uc.mem_map(scratch_base, _page_align_up(scratch_size),
                    unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE)
         uc.mem_map(STUB_BASE, STUB_SIZE, unicorn.UC_PROT_ALL)
+        # fld qword ptr [FLD_SLOT]; ret  - the tail a stub jumps to when its
+        # handler returns a float (a C function returning double in ST(0)).
+        uc.mem_write(FLD_TRAMPOLINE, b"\xdd\x05" + struct.pack("<I", FLD_SLOT) + b"\xc3")
         uc.reg_write(UC.UC_X86_REG_FPCW, MSVC_FPCW)   # see MSVC_FPCW
         self.uc = uc
         self.esp0 = 0
@@ -238,6 +243,14 @@ class Sandbox:
 
         `args` holds raw unsigned dwords; callers that care about sign use
         `to_i32` from tools.cints.
+
+        A handler that returns a Python `float` makes the stub return it the
+        way MSVC returns `double`: in ST(0). A hook cannot push onto the x87
+        stack itself, so the double is parked at FLD_SLOT and execution
+        continues at FLD_TRAMPOLINE (`fld qword ptr [FLD_SLOT]; ret`), which
+        pops the return address like the real callee would. Only `pop=0`
+        (cdecl) is supported for that case - which is every Lua API that
+        returns `lua_Number` (luaL_checknumber, lua_tonumber).
         """
         def hook(uc, address, size, _user):
             esp = uc.reg_read(UC.UC_X86_REG_ESP)
@@ -245,6 +258,12 @@ class Sandbox:
             args = struct.unpack(f"<{nargs}I", uc.mem_read(esp + 4, 4 * nargs))
             self.calls.append((va, args))
             eax = handler(self, args) if handler else 0
+            if isinstance(eax, float):
+                if pop:
+                    raise NotImplementedError("float results are only supported for cdecl stubs")
+                uc.mem_write(FLD_SLOT, struct.pack("<d", eax))
+                uc.reg_write(UC.UC_X86_REG_EIP, FLD_TRAMPOLINE)
+                return
             uc.reg_write(UC.UC_X86_REG_EAX, (eax or 0) & 0xFFFFFFFF)
             uc.reg_write(UC.UC_X86_REG_ESP, esp + 4 + 4 * pop)
             uc.reg_write(UC.UC_X86_REG_EIP, ret)
@@ -256,6 +275,8 @@ class Sandbox:
         pointers the code under test fetches from a struct (a FILTER's
         func_proc, an EXFUNC slot) rather than calling by rel32."""
         va = self._next_stub
+        if va >= FLD_TRAMPOLINE:
+            raise RuntimeError("out of stub addresses")
         self._next_stub += 0x10
         self.write(va, b"\xc3")     # never reached; keeps a disassembler happy
         return self.stub(va, handler, nargs, pop=pop)
@@ -358,7 +379,7 @@ class ObjectCanvas:
     PIXEL = 8  # bytes
 
     def __init__(self, img: PEImage, w: int, h: int, pitch: int | None = None,
-                 slack: int = 4, fp: int = 0):
+                 slack: int = 4, fp: int = 0, scratch_size: int = 0x00100000):
         if pitch is None:
             pitch = w + (w & 1)
         if pitch % 2:
@@ -367,12 +388,13 @@ class ObjectCanvas:
         self.row_bytes = pitch * self.PIXEL
         self.rows = h + 2 * slack
 
-        self.sb = Sandbox(img)
+        self.sb = Sandbox(img, scratch_size=scratch_size)
         b = self.sb.scratch_base
         self.fpip = b
         self.image = _align16(b + 0x1000 + slack * self.row_bytes)
         self.temp = _align16(self.image + (self.rows + slack) * self.row_bytes)
         end = self.temp + (self.rows + slack) * self.row_bytes
+        self.end = end      # first scratch byte past both buffers (tools.filter_sandbox puts the FILTER here)
         if end - b > self.sb.scratch_size:
             raise ValueError("canvas does not fit in the sandbox scratch")
 

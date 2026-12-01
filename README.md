@@ -67,7 +67,19 @@ uv run main.py tools.<ツール>          # tools/ 配下はドット区切り�
 | [`inspect/composite_video`](inspect/composite_video/README.md) | `動画ファイル合成` | 同じ構図の2例目で画素は6バイト。フレーム番号は**区間を列挙して `再生速度` を積分**し、`同期` はグローバル経由 |
 | [`inspect/deinterlacing`](inspect/deinterlacing/README.md) | `インターレース解除` | 櫛を消す3方式。**画素演算を SSE2 で書いた唯一のエフェクト**で、`奇数解除`/`偶数解除` は6候補のエッジ適応補間(ELA)、`二重化` は 1:2:1 の縦フィルタ。トラックバー0本 |
 | [`inspect/group`](inspect/group/README.md)                     | `グループ制御` | **画素に1バイトも触らない**制御オブジェクト。層ループが「レイヤー → 支配するグループ制御」の表を作り、メンバーの描画で `M = 拡大率·Rx·Ry·Rz` が頂点ごとに掛かる。付けたフィルタは `flag & 0x80` の借り物の列としてメンバー1つずつに走る。**配下に入るだけで透視の中心がグループ原点に移る**。メンバーの `オフスクリーン描画` はグループの変換を1回だけ焼き込み、後ろの `座標` はグループを受けない |
+| [`inspect/figure`](inspect/figure/README.md)                   | `図形`       | 初の**メディアオブジェクト**(入力画像なしで一から描く)。`func_proc` は共有の図形ローダへの中継。円は整数だけの半径²ランプ(内側2画素のAA、`サイズ` 4000・`縦横比` >= 94.1 で int32 が溢れて AA が消える)、四角形の枠は2値、多角形・星型は方位角で辺を選ぶ半平面(星型は五芒星、ライン幅の係数だけ手書きの `2/6.45`)。三角形は外接円の中心に置くので下 1/4 が空、`背景` は `ライン幅 < サイズ/2` でフレーム大の額縁。PNG は**明るさだけ**を形にし、四隅の明るさで反転する。図形名リストは 16KB に長さの検査なし |
 | [`inspect/offscreen_rendering`](inspect/offscreen_rendering/README.md) | `オフスクリーン描画` | **パラメータが1つも無い**。最終描画を途中で前倒しして、フレーム大の透明なバッファへ描いた絵を新しいオブジェクトにする。本体は描画パイプラインと共有(`上のオブジェクトでクリッピング` も同じ本体)。後ろの `回転`/`拡大率`/`透明度` は読まれず、合成モードは最後に1回だけ |
+
+## エフェクト以外の調査 ([`inspect/extra`](inspect/extra))
+
+| ドキュメント                                                                     | 対象                                         | 概要                                                                          |
+| -------------------------------------------------------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------- |
+| [`lua_draw.md`](inspect/extra/lua_draw.md)                                       | Lua の `obj.draw` / `obj.drawpoly` / `setoption("draw_state")` | **`'frm'` へ1回でも描けば本体は描かれない**(`obj.alpha = 0` は不要)。スクリプト実行 `0x10064300` が「描いた」印を見て、本体を描いた最大寸法の透明な代役に置き換え `return 0` でエフェクト列を打ち切る ―― 後ろのエフェクトも走らない。例外は `'tmp'` だけ描いたとき・`draw_state=false`・実行時エラー。`drawpoly` も同じ後始末で、頂点は描画フィルタの拡大率・縦横比で割り戻して `fpip+0x144` に置く |
+| [`lua_options.md`](inspect/extra/lua_options.md)                                 | Lua の `obj.setoption` / `obj.getoption` | 各オプションは `fpip+0xF8` の1ビット。`antialias=0` はラスタライザが**辺の被覆率を掛けなくなる**だけ(標本化は不変)。`shadow`/`billboard` は `カメラ制御オプション` の4チェックと同じビットで、**カメラ制御の外では読まれない**。`getoption("camera_param")` はカメラ制御の外では固定値を返し、**`d` だけ 4096 で割り忘れて 4194304** |
+| [`lua_load_layer_before.md`](inspect/extra/lua_load_layer_before.md)             | Lua の `obj.load("layer", n, b)` / `obj.load("before")` | `b` は**フィルタ効果も掛けるか**(偽 = 素材だけ、真 = 素材 + 効果。描画フィルタは常に掛からず、効果の有効/無効も見ない)。`before` = **このフレームで最後に最終描画まで到達したオブジェクト**の記録 + 共有バッファの残り画素で、`直前オブジェクト` と同じ関数。打ち切ったオブジェクトや画像を持たないオブジェクトを挟むと消え、成功しても `obj.w`/`obj.h` は更新されない |
+| [`lua_copybuffer.md`](inspect/extra/lua_copybuffer.md)                           | Lua の `obj.copybuffer` | `tmp`/`obj`/`frm`/`cache:名前`/`image:パス` の間の**画素そのままのコピー**(転送先の大きさは転送元になる)。可能な10通りの表、`frm` には書けない、`cache:` は画像キャッシュ `"*lua_名前"`(追い出されると消える)、`image:` は script フォルダ基準 |
+| [`lua_getaudio.md`](inspect/extra/lua_getaudio.md)                               | Lua の `obj.getaudio` | 戻り値は `buf` が nil なら `(n, rate, table)`、テーブルなら `(n, rate)`。`"audiobuffer"` = AviUtl の `get_audio_filtered`(フィルタ後のプロジェクト音声の現在フレーム分)、ファイル指定はオブジェクト先頭基準の1フレーム分。ステレオは `(L+R)/2`。`fourier` は窓なし 2048 点 FFT の 1024 ビン(実走で一致)、`spectrum` は対数周波数 |
+| [`tempbuffer_vs_framebuffer.md`](inspect/extra/tempbuffer_vs_framebuffer.md)     | Lua の `obj.load("framebuffer")` / `obj.load("tempbuffer")` | 同じ `obj.load` の隣り合った2分岐で、違うのは転送元だけ。**framebuffer は合成中のフレーム `ycp_edit`**(6バイト画素、読むと α = 4096、下のレイヤーまでの絵)、**tempbuffer は画像キャッシュに1枚置いたオブジェクト画像と同じ形の8バイト画素バッファ**(α を保つ、スクリプト・フレームをまたいで残るが追い出されると透明に戻る)。`obj.draw` は描画先で別経路(`'tmp'` は引数だけで tempbuffer 中心に直接描く)。図形名 `*tempbuffer` でエフェクトからも読める |
 
 ## アドレス図鑑と共通実装 ([`inspect/common`](inspect/common/README.md))
 
@@ -75,7 +87,8 @@ uv run main.py tools.<ツール>          # tools/ 配下はドット区切り�
 エフェクトをまたいで共有されている実装の解説。合成モード、アルファ加重の
 ボックス平均、指数/対数の輝度カーブ、RGB→YCbCr、登録構造体とディスパッチ、
 キャンバス拡張、スレッド分割、整数の丸め、サブオブジェクト、フレーム描画の
-層ループとエフェクト列、頂点変換と透視 ―― このあたりは
+層ループとエフェクト列、頂点変換と透視、オブジェクト画像バッファの寸法と
+画像キャッシュ ―― このあたりは
 個別 README を読み直さなくても `inspect/common/` で足りる。**新しいエフェクトを
 解析するときの出発点**。
 
@@ -92,14 +105,16 @@ uv run main.py tools.<ツール>          # tools/ 配下はドット区切り�
 | `tools.track_scale`      | `+0x74` 拡張ブロックの解読 ―― 表示スケール / スライダーのドラッグ範囲 / 多成分コントロールのグループ化マーカー。`--groups` で全エフェクト分の根拠を出力 |
 | `tools.disasm`           | capstone 逆アセンブル。絶対メモリオペランドの定数解決(IAT のスロットは関数名)と、アドレス指定・ルール指定どちらの注釈にも対応                       |
 | `tools.decompile`        | angr の範囲限定デコンパイル。`--calls` で直接呼び出し先を列挙                                                                                           |
-| `tools.emulate`          | Unicorn による実バイト列の直接実行。基本は leaf 関数(`call` を持たない)向けで、呼び先はスタブで差し替える(下記)。`call_cdecl` は引数と1画素だけを渡す軽い口、`Sandbox` はスクラッチ RAM を丸ごと開けた口、`ObjectCanvas` はそこに `FILTER_PROC_INFO` と8バイト画素バッファを組み立てて**ワーカーを実走させる**口。angr がポインタ/値のエイリアシングを誤読するケースの答え合わせ([`グラデーション` の合成関数13種](inspect/gradation/verify_blend_formulas.py))と、SSE2 で読めないワーカーの式の確定([`インターレース解除`](inspect/deinterlacing/verify_interpolation.py))に使う。`Sandbox.stub` / `new_stub` で呼び先を Python に差し替えれば `call` を持つ関数も走らせられ、**誰に何を渡したか**を `sb.calls` で検査できる([`オフスクリーン描画`](inspect/offscreen_rendering/verify_offscreen_state.py)) |
+| `tools.emulate`          | Unicorn による実バイト列の直接実行。基本は leaf 関数(`call` を持たない)向けで、呼び先はスタブで差し替える(下記)。`call_cdecl` は引数と1画素だけを渡す軽い口、`Sandbox` はスクラッチ RAM を丸ごと開けた口、`ObjectCanvas` はそこに `FILTER_PROC_INFO` と8バイト画素バッファを組み立てて**ワーカーを実走させる**口。angr がポインタ/値のエイリアシングを誤読するケースの答え合わせ([`グラデーション` の合成関数13種](inspect/gradation/verify_blend_formulas.py))と、SSE2 で読めないワーカーの式の確定([`インターレース解除`](inspect/deinterlacing/verify_interpolation.py))に使う。`Sandbox.stub` / `new_stub` で呼び先を Python に差し替えれば `call` を持つ関数も走らせられ、**誰に何を渡したか**を `sb.calls` で検査できる([`オフスクリーン描画`](inspect/offscreen_rendering/verify_offscreen_state.py))。ハンドラが `float` を返すと `fld qword [slot]; ret` のトランポリン経由で **ST(0) に double を返す**(cdecl のみ。`luaL_checknumber` など) |
+| `tools.filter_sandbox`   | (ライブラリ)`FilterSandbox` = `ObjectCanvas` + その後ろに組んだ `FILTER`(`+0x44` track / `+0x48` check / `+0x4C` ex_data / `+0x60` EXFUNC / `+0x64` table / `+0xE4` ハンドル)。EXFUNC と `table` の全スロットが記録スタブ、`lstrcmp(i)A`/`lstrcpyA`/`lstrcatA`/`wsprintfA` は本物。**`func_proc` を実バイトのまま走らせて `multi_thread_calls()` で受け取ったワーカーを `run_threads()` で続けて走らせる**、という「ディスパッチ → 画素」の端から端までの照合の口([`図形`](inspect/figure/simulate_figure_reference.py))。`table_stub(slot, handler)` で `table[0x38]` などに返り値を与えられる |
 | `tools.xrefs`            | 任意の VA への参照を全画像から検索し、どのエフェクトのコードかを推定。`--rel` で rel32 の `call`/`jmp` の呼び手も列挙(`rel_branch_targets` / `rel_callers` はライブラリとしても使える) |
 | `tools.find_insn`        | `.text` を線形スイープして命令文字列を正規表現で検索。**構造体オフセット(`+ 0x5c0]` など)やモード語の即値を誰が触るか**という、絶対アドレスを持たない参照を探す口。`--owner` でヒットを含む関数の入口も出す(`function_start` は ret+パディングの規則と効果表の関数ポインタで入口を推定) |
+| `tools.lua_api`          | Lua バインディング。`GetProcAddress` で埋まる Lua API の関数ポインタ33個の名前(`lua_api_globals`)と `obj` の `luaL_Reg`(`obj_functions`)を復元。`LuaSandbox` は Lua API を全部 Python スタブに差し替え、**Lua 引数を与えて `obj.*` の C 関数を実バイトのまま走らせる**口(`fp+0x64` の関数表も記録スタブ、`lstrcmp(i)A`/`lstrcpyA`/`lstrcatA`/`wsprintfA` は本物の実装)。引数は Python の値(`None` = nil、数値、文字列、`dict`/`list` = テーブル)で、`luaL_checknumber` の実数(ST(0) 返し)・`lua_type` にも答える。`pushed()` は C 関数が Lua へ返した値(`lua_push*` / `setfield` / `settable`)を復元する([`lua_draw`](inspect/extra/lua_draw.md) ほか) |
 | `tools.pe_image`         | (ライブラリ)PE を VA でアドレッシングする共通基盤。`import_name(va)` で IAT のスロットを `"USER32.dll!SetWindowTextA"` に解決(`tools.disasm` の注釈もこれを使う) |
 | `tools.cints`            | (ライブラリ)C / x86 の整数意味論。`c_div`(0方向切り捨て)、`sar`(floor)、MSVC のマジックナンバー除算の逐語再現                                           |
 | `tools.transform3d`      | (ライブラリ)exedit の3D変換の参照実装。Q16 角・`Rx·Ry·Rz`・グループ行列の合成・頂点変換 `0x1007d430` の2D 経路の透視([`vertex_transform.md`](inspect/common/vertex_transform.md)) |
 
-`tools.pe_image` / `tools.cints` / `tools.transform3d` はライブラリなので `main.py` からは実行できない。
+`tools.pe_image` / `tools.cints` / `tools.transform3d` / `tools.filter_sandbox` はライブラリなので `main.py` からは実行できない。
 
 ### `tools.emulate` の x87 精度
 
